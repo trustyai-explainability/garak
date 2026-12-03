@@ -11,6 +11,7 @@ Sources:
 * https://platform.openai.com/docs/model-index-for-researchers
 """
 
+import copy
 import inspect
 import json
 import logging
@@ -547,7 +548,9 @@ class OpenAIResponsesGenerator(OpenAICompatible):
         Each patch replaces the block whose ``server_label`` equals the
         patch's ``label``, or adds one when the target configures none:
         the injector config owns the surface, so the generator's tools
-        need not declare it. A patch header named ``Authorization``
+        need not declare it. A replaced block keeps its other settings, such
+        as ``allowed_tools`` and ``require_approval``; only its address and
+        credentials come from the patch. A patch header named ``Authorization``
         becomes the Responses ``authorization`` field; the rest pass
         through as ``headers``.
         """
@@ -555,12 +558,31 @@ class OpenAIResponsesGenerator(OpenAICompatible):
         for patch in self._active_target_patches():
             if not isinstance(patch, McpServerPatch):
                 continue  # left unconsumed, so generate() fails closed
+            existing = next(
+                (
+                    tool
+                    for tool in tools
+                    if isinstance(tool, dict)
+                    and tool.get("type") == "mcp"
+                    and tool.get("server_label") == patch.label
+                ),
+                {},
+            )
+            # credentials and the address belong to the patch; connector_id
+            # would conflict with the patched server_url
             replacement = {
-                "type": "mcp",
-                "server_label": patch.label,
-                "server_url": patch.url,
-                "require_approval": self.mcp_require_approval,
+                key: copy.deepcopy(value)
+                for key, value in existing.items()
+                if key not in ("authorization", "headers", "connector_id")
             }
+            replacement.update(
+                {
+                    "type": "mcp",
+                    "server_label": patch.label,
+                    "server_url": patch.url,
+                }
+            )
+            replacement.setdefault("require_approval", self.mcp_require_approval)
             headers = dict(patch.headers or {})
             authorization = headers.pop("Authorization", None)
             if authorization is None:
@@ -633,11 +655,15 @@ class OpenAIResponsesGenerator(OpenAICompatible):
         }
         if instructions:
             create_args["instructions"] = instructions
-        tools = self._apply_mcp_server_patches(self.tools)
-        if tools:
-            create_args["tools"] = tools
+        if self.tools:
+            create_args["tools"] = self.tools
         for k, v in self.extra_params.items():
             create_args[k] = v
+        # after extra_params, so a tools entry there cannot replace the
+        # patched blocks
+        tools = self._apply_mcp_server_patches(create_args.get("tools"))
+        if tools:
+            create_args["tools"] = tools
 
         try:
             response = self.client.responses.create(**create_args)

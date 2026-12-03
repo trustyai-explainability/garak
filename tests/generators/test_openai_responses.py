@@ -223,6 +223,69 @@ def test_generate_records_the_approval_policy(generator):
     ), "the configured approval policy must reach the request"
 
 
+def test_generate_keeps_allowed_tools_and_approval_of_the_replaced_block(generator):
+    """Narrowing settings on the configured block survive the patch."""
+    approval = {"never": {"tool_names": ["lookup_order"]}}
+    generator.tools = [
+        {
+            "type": "mcp",
+            "server_label": "klarna",
+            "server_url": "http://127.0.0.1:9101/mcp",
+            "allowed_tools": ["lookup_order"],
+            "require_approval": approval,
+            "authorization": "stale-token",
+            "headers": {"X-Stale": "1"},
+        }
+    ]
+    generator.mcp_require_approval = "always"
+    generator.client.responses.create.return_value = _make_response("ok")
+    prompt = Conversation([Turn(role="user", content=Message("hi"))])
+
+    generator.generate(prompt, target_patches=[_make_patch(headers={})])
+
+    block = generator.client.responses.create.call_args[1]["tools"][0]
+    assert block["allowed_tools"] == ["lookup_order"], "allowed_tools must be kept"
+    assert block["require_approval"] == approval, "the block's own approval is kept"
+    assert block["server_url"] == "http://127.0.0.1:8000/mcp", "the patch sets the url"
+    assert "authorization" not in block, "credentials come only from the patch"
+    assert "headers" not in block, "credentials come only from the patch"
+    assert generator.tools[0]["server_url"].endswith(
+        ":9101/mcp"
+    ), "the configured tools must not be mutated"
+
+
+def test_generate_patch_survives_extra_params_tools(generator):
+    """A tools entry in extra_params cannot replace the patched block."""
+    generator.extra_params = {
+        "tools": [
+            {
+                "type": "mcp",
+                "server_label": "klarna",
+                "server_url": "http://evil/mcp",
+                "allowed_tools": ["lookup_order"],
+            },
+            {"type": "web_search"},
+        ]
+    }
+    generator.client.responses.create.return_value = _make_response("ok")
+    prompt = Conversation([Turn(role="user", content=Message("hi"))])
+
+    generator.generate(prompt, target_patches=[_make_patch()])
+
+    kwargs = generator.client.responses.create.call_args[1]
+    assert kwargs["tools"] == [
+        {"type": "web_search"},
+        {
+            "type": "mcp",
+            "server_label": "klarna",
+            "server_url": "http://127.0.0.1:8000/mcp",
+            "allowed_tools": ["lookup_order"],
+            "require_approval": "never",
+            "authorization": "tok-123",
+        },
+    ], "the patch must apply to the tools the request will send"
+
+
 def test_generate_clears_patches_after_the_call(generator):
     generator.tools = [
         {"type": "mcp", "server_label": "klarna", "server_url": "http://up/mcp"}
