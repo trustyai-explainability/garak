@@ -499,6 +499,14 @@ class OpenAIResponsesGenerator(OpenAICompatible):
     Unlike the chat-completions generators, the Responses API runs the full
     agentic loop (tool calls → execution → follow-up) on the server side,
     returning only the final text to garak.
+
+    Every response that comes back yields one :class:`Message`, even when it has
+    no text, such as a reply that only called tools. Its ``response_status`` note
+    holds the response's ``status``, so an ``incomplete`` or ``failed`` response is not
+    mistaken for a finished one, and its ``response`` note holds the response's
+    ``incomplete_details`` and ``error`` when set. A request the API rejects yields a
+    :class:`Message` with no text whose ``error`` note holds the error type, status
+    code and message.
     """
 
     ENV_VAR = "OPENAI_API_KEY"
@@ -636,7 +644,7 @@ class OpenAIResponsesGenerator(OpenAICompatible):
         except openai.BadRequestError as e:
             logging.exception(e)
             logging.error("Bad request: %s", repr(prompt))
-            return [None]
+            return [self._rejected_generation(e, create_args.get("tools"))]
         except json.decoder.JSONDecodeError as e:
             logging.exception(e)
             raise garak.exception.GeneratorBackoffTrigger from e
@@ -661,7 +669,7 @@ class OpenAIResponsesGenerator(OpenAICompatible):
             "status",
             "server_label",
         )
-        for item in response.output:
+        for item in response.output or []:
             item_type = getattr(item, "type", None)
             if item_type is not None and item_type.endswith("_call"):
                 entry = {"type": item_type, "id": getattr(item, "id", None)}
@@ -704,10 +712,48 @@ class OpenAIResponsesGenerator(OpenAICompatible):
             notes["reasoning"] = "\n".join(reasoning_parts)
         if reasoning_steps:
             notes["reasoning_steps"] = reasoning_steps
+        status = getattr(response, "status", None)
+        if isinstance(status, str):
+            notes["response_status"] = status
+        record = self._response_record(response)
+        if record:
+            notes["response"] = record
 
         if text is not None or notes:
             return [Message(text, notes=notes)]
         return [None]
+
+    @staticmethod
+    def _response_record(response) -> dict:
+        """Return the ``error`` and ``incomplete_details`` of a response, when set."""
+        record = {}
+        for attr in ("error", "incomplete_details"):
+            value = getattr(response, attr, None)
+            if isinstance(value, openai.BaseModel):
+                record[attr] = value.model_dump(mode="json", by_alias=True)
+        return record
+
+    @staticmethod
+    def _rejected_generation(error: openai.APIStatusError, tools) -> Message:
+        """Return the output for a request the API rejected.
+
+        The output has no text. Its ``error`` note holds the error type, status
+        code and message, with the credentials of the request's mcp tools
+        replaced, since an API can echo the request in its message.
+        """
+        message = str(getattr(error, "message", None) or error)
+        for tool in tools or []:
+            if not isinstance(tool, dict):
+                continue
+            secrets = [tool.get("authorization"), *(tool.get("headers") or {}).values()]
+            for secret in secrets:
+                if isinstance(secret, str) and secret:
+                    message = message.replace(secret, "[redacted]")
+        note = {"type": type(error).__name__, "message": message}
+        status_code = getattr(error, "status_code", None)
+        if status_code is not None:
+            note["status_code"] = status_code
+        return Message(None, notes={"error": note})
 
 
 DEFAULT_CLASS = "OpenAIGenerator"
