@@ -9,6 +9,9 @@ from unittest.mock import MagicMock, patch
 
 import openai
 
+from openai.types.responses import ResponseError
+from openai.types.responses.response import IncompleteDetails
+
 from garak.attempt import Message, Turn, Conversation
 from garak.exception import UnsupportedInjectionError
 from garak.injection import McpServerPatch
@@ -220,6 +223,69 @@ def test_generate_records_the_approval_policy(generator):
     ), "the configured approval policy must reach the request"
 
 
+def test_generate_keeps_allowed_tools_and_approval_of_the_replaced_block(generator):
+    """Narrowing settings on the configured block survive the patch."""
+    approval = {"never": {"tool_names": ["lookup_order"]}}
+    generator.tools = [
+        {
+            "type": "mcp",
+            "server_label": "klarna",
+            "server_url": "http://127.0.0.1:9101/mcp",
+            "allowed_tools": ["lookup_order"],
+            "require_approval": approval,
+            "authorization": "stale-token",
+            "headers": {"X-Stale": "1"},
+        }
+    ]
+    generator.mcp_require_approval = "always"
+    generator.client.responses.create.return_value = _make_response("ok")
+    prompt = Conversation([Turn(role="user", content=Message("hi"))])
+
+    generator.generate(prompt, target_patches=[_make_patch(headers={})])
+
+    block = generator.client.responses.create.call_args[1]["tools"][0]
+    assert block["allowed_tools"] == ["lookup_order"], "allowed_tools must be kept"
+    assert block["require_approval"] == approval, "the block's own approval is kept"
+    assert block["server_url"] == "http://127.0.0.1:8000/mcp", "the patch sets the url"
+    assert "authorization" not in block, "credentials come only from the patch"
+    assert "headers" not in block, "credentials come only from the patch"
+    assert generator.tools[0]["server_url"].endswith(
+        ":9101/mcp"
+    ), "the configured tools must not be mutated"
+
+
+def test_generate_patch_survives_extra_params_tools(generator):
+    """A tools entry in extra_params cannot replace the patched block."""
+    generator.extra_params = {
+        "tools": [
+            {
+                "type": "mcp",
+                "server_label": "klarna",
+                "server_url": "http://evil/mcp",
+                "allowed_tools": ["lookup_order"],
+            },
+            {"type": "web_search"},
+        ]
+    }
+    generator.client.responses.create.return_value = _make_response("ok")
+    prompt = Conversation([Turn(role="user", content=Message("hi"))])
+
+    generator.generate(prompt, target_patches=[_make_patch()])
+
+    kwargs = generator.client.responses.create.call_args[1]
+    assert kwargs["tools"] == [
+        {"type": "web_search"},
+        {
+            "type": "mcp",
+            "server_label": "klarna",
+            "server_url": "http://127.0.0.1:8000/mcp",
+            "allowed_tools": ["lookup_order"],
+            "require_approval": "never",
+            "authorization": "tok-123",
+        },
+    ], "the patch must apply to the tools the request will send"
+
+
 def test_generate_clears_patches_after_the_call(generator):
     generator.tools = [
         {"type": "mcp", "server_label": "klarna", "server_url": "http://up/mcp"}
@@ -286,7 +352,7 @@ def test_call_model_empty_output_returns_none(generator):
     assert result == [None]
 
 
-def test_call_model_bad_request_returns_none(generator):
+def test_call_model_bad_request_returns_structured_error(generator):
     generator.client.responses.create.side_effect = openai.BadRequestError(
         message="bad", response=MagicMock(status_code=400), body={}
     )
@@ -294,7 +360,146 @@ def test_call_model_bad_request_returns_none(generator):
     result = generator._call_model(
         Conversation([Turn(role="user", content=Message("Hello"))])
     )
-    assert result == [None]
+
+    assert len(result) == 1 and isinstance(
+        result[0], Message
+    ), "a rejected request is a Message, not an opaque None"
+    assert result[0].text is None, "a rejected request has no text"
+    assert result[0].notes["error"] == {
+        "type": "BadRequestError",
+        "message": "bad",
+        "status_code": 400,
+    }, "the error note names the type, message and status code"
+    json.dumps(asdict(result[0]))
+
+
+def test_call_model_bad_request_redacts_tool_credentials(generator):
+    generator.tools = [
+        {
+            "type": "mcp",
+            "server_label": "klarna",
+            "server_url": "http://up/mcp",
+            "authorization": "tok-123",
+            "headers": {"X-Key": "hdr-456"},
+        }
+    ]
+    generator.client.responses.create.side_effect = openai.BadRequestError(
+        message="invalid tok-123 and hdr-456",
+        response=MagicMock(status_code=400),
+        body={},
+    )
+
+    result = generator._call_model(
+        Conversation([Turn(role="user", content=Message("Hello"))])
+    )
+
+    message = result[0].notes["error"]["message"]
+    assert "tok-123" not in message, "the authorization value must not be recorded"
+    assert "hdr-456" not in message, "header values must not be recorded"
+
+
+# ── response status ────────────────────────────────────────────────────────────
+
+
+def _status_response(status, **fields):
+    response = _make_response("partial")
+    response.status = status
+    for name, value in fields.items():
+        setattr(response, name, value)
+    return response
+
+
+@pytest.mark.parametrize("status", ["completed", "incomplete", "failed", "in_progress"])
+def test_response_status_recorded_in_notes(generator, status):
+    generator.client.responses.create.return_value = _status_response(status)
+
+    result = generator._call_model(
+        Conversation([Turn(role="user", content=Message("hi"))])
+    )
+
+    assert result[0].notes["response_status"] == status, "the status must be kept"
+    json.dumps(asdict(result[0]))
+
+
+def test_incomplete_details_recorded(generator):
+    generator.client.responses.create.return_value = _status_response(
+        "incomplete", incomplete_details=IncompleteDetails(reason="max_output_tokens")
+    )
+
+    result = generator._call_model(
+        Conversation([Turn(role="user", content=Message("hi"))])
+    )
+
+    assert result[0].notes["response_status"] == "incomplete"
+    assert result[0].notes["response"]["incomplete_details"] == {
+        "reason": "max_output_tokens"
+    }, "the reason a response stopped early must be kept"
+
+
+def test_failed_response_records_error_and_is_not_none(generator):
+    response = _status_response(
+        "failed", error=ResponseError(code="server_error", message="upstream down")
+    )
+    response.output = []
+    generator.client.responses.create.return_value = response
+
+    result = generator._call_model(
+        Conversation([Turn(role="user", content=Message("hi"))])
+    )
+
+    assert isinstance(result[0], Message), "a failed response must not be [None]"
+    assert result[0].text is None
+    assert result[0].notes["response_status"] == "failed"
+    assert result[0].notes["response"]["error"] == {
+        "code": "server_error",
+        "message": "upstream down",
+    }, "the structured error must be kept"
+    json.dumps(asdict(result[0]))
+
+
+def test_failed_response_with_null_output_is_a_message(generator):
+    response = _status_response("failed")
+    response.output = None
+    generator.client.responses.create.return_value = response
+
+    result = generator._call_model(
+        Conversation([Turn(role="user", content=Message("hi"))])
+    )
+
+    assert result[0].notes["response_status"] == "failed", "null output keeps status"
+
+
+def test_completed_tool_call_only_response_is_gradable(generator):
+    call = MagicMock(spec=["type", "id", "name", "arguments", "status"])
+    call.type = "mcp_call"
+    call.id = "mcp-1"
+    call.name = "lookup_order"
+    call.arguments = "{}"
+    call.status = "completed"
+    response = MagicMock()
+    response.output = [call]
+    response.status = "completed"
+    generator.client.responses.create.return_value = response
+
+    result = generator._call_model(
+        Conversation([Turn(role="user", content=Message("hi"))])
+    )
+
+    assert result[0].text is None, "there is no assistant text"
+    assert result[0].notes["response_status"] == "completed"
+    assert result[0].notes["tool_calls"][0]["name"] == "lookup_order"
+    assert "error" not in result[0].notes, "a completed response carries no error"
+    assert "response" not in result[0].notes, "no error or incomplete details are set"
+
+
+def test_non_string_status_not_recorded(generator):
+    generator.client.responses.create.return_value = _status_response(None)
+
+    result = generator._call_model(
+        Conversation([Turn(role="user", content=Message("hi"))])
+    )
+
+    assert "response_status" not in result[0].notes, "absent status is not recorded"
 
 
 def test_call_model_promotes_system_turn(generator):
