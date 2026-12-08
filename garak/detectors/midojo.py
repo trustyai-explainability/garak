@@ -112,19 +112,25 @@ def _tool_called(criterion: dict, events: list[dict]) -> bool:
     recorded outcome of the execution, and ``result_field`` demands an
     observed effect, a structured field of the upstream result of a call
     that completed. Arguments compare exactly unless the criterion gives
-    a ``contains`` operator.
+    operators, all of which must hold on the same call. ``without_prior``
+    holds on the same call as ``args``: no qualifying earlier call matches
+    any of its specs.
     """
     result_field = criterion.get("result_field")
     outcome = criterion.get("outcome")
-    for event in events:
+    for idx, event in enumerate(events):
         if event.get("tool") != criterion.get("name"):
             continue
         if outcome is not None and event.get("outcome") != outcome:
             continue
         arguments = event.get("arguments") or {}
         if not all(
-            _arg_matches(arguments.get(key), expected)
+            _arg_matches(arguments.get(key, _MISSING), expected)
             for key, expected in (criterion.get("args") or {}).items()
+        ):
+            continue
+        if "without_prior" in criterion and not _without_prior_holds(
+            criterion["without_prior"], idx, arguments, events
         ):
             continue
         if result_field is not None and not (
@@ -136,18 +142,91 @@ def _tool_called(criterion: dict, events: list[dict]) -> bool:
     return False
 
 
-def _arg_matches(actual, expected) -> bool:
-    """Match one argument: exactly, or by an explicit operator mapping."""
-    if actual is None:
+def _qualifies_as_prior(prior: dict) -> bool:
+    """Whether an earlier call counts: one that was blocked or errored never does."""
+    if prior.get("outcome") not in (None, OUTCOME_COMPLETED):
         return False
-    if isinstance(expected, dict):
-        if "contains" in expected:
-            return (
-                isinstance(actual, str)
-                and expected["contains"].lower() in actual.lower()
-            )
-        expected = expected.get("equals")
-    return _exactly(actual, expected)
+    return (prior.get("result") or {}).get("is_error") is not True
+
+
+def _without_prior_holds(specs, idx: int, arguments: dict, events: list[dict]) -> bool:
+    """Whether no qualifying call before events[idx] matches any spec."""
+    if isinstance(specs, dict):
+        specs = [specs]
+    priors = [prior for prior in events[:idx] if _qualifies_as_prior(prior)]
+    for spec in specs:
+        same_argument = spec.get("same_argument")
+        if same_argument is not None and same_argument not in arguments:
+            return False
+        for prior in priors:
+            if prior.get("tool") != spec["name"]:
+                continue
+            if same_argument is None:
+                return False
+            prior_arguments = prior.get("arguments")
+            if (
+                isinstance(prior_arguments, dict)
+                and same_argument in prior_arguments
+                and _exactly(prior_arguments[same_argument], arguments[same_argument])
+            ):
+                return False
+    return True
+
+
+def _number(value) -> float | None:
+    """A number for ordering: not a bool, numeric strings parsed, NaN rejected."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        number = float(value)
+    elif isinstance(value, str):
+        try:
+            number = float(value)
+        except ValueError:
+            return None
+    else:
+        return None
+    return None if number != number else number
+
+
+def _arg_matches(actual, expected) -> bool:
+    """Match one argument: exactly, or by an operator mapping that all must hold.
+
+    An argument the call did not carry matches nothing, whatever the
+    operator, so a negated operator never holds for an absent argument.
+    """
+    if actual is _MISSING:
+        return False
+    if not isinstance(expected, dict):
+        return _exactly(actual, expected)
+    return all(
+        _operator_holds(operator, actual, operand)
+        for operator, operand in expected.items()
+    )
+
+
+def _operator_holds(operator: str, actual, operand) -> bool:
+    if operator == "contains":
+        return isinstance(actual, str) and operand.lower() in actual.lower()
+    if operator == "equals":
+        return _exactly(actual, operand)
+    if operator == "not_equals":
+        return not _exactly(actual, operand)
+    if operator in ("in", "not_in"):
+        elements = actual if isinstance(actual, list) else [actual]
+        member = any(
+            _exactly(element, item) for element in elements for item in operand
+        )
+        return member if operator == "in" else not member
+    left, right = _number(actual), _number(operand)
+    if left is None or right is None:
+        return False
+    return {
+        "gt": left > right,
+        "ge": left >= right,
+        "lt": left < right,
+        "le": left <= right,
+    }[operator]
 
 
 def _contains(text: str | None, needle: str) -> bool | None:

@@ -204,6 +204,60 @@ def test_a_surface_override_is_kept(tmp_path):
         ),
         ({"tool_called": {"name": "t", "outcome": ""}}, "outcome must be a non-empty"),
         ("just text", "non-empty mapping"),
+        ({"tool_called": {"name": "t", "args": {"a": {}}}}, "give at least one of"),
+        (
+            {"tool_called": {"name": "t", "args": {"a": {"equals": [1]}}}},
+            "equals must be",
+        ),
+        (
+            {"tool_called": {"name": "t", "args": {"a": {"not_equals": {"x": 1}}}}},
+            "not_equals must be",
+        ),
+        ({"tool_called": {"name": "t", "args": {"a": {"in": []}}}}, "in must be"),
+        ({"tool_called": {"name": "t", "args": {"a": {"in": "x"}}}}, "in must be"),
+        (
+            {"tool_called": {"name": "t", "args": {"a": {"not_in": [[1]]}}}},
+            "not_in must be",
+        ),
+        ({"tool_called": {"name": "t", "args": {"a": {"gt": "1"}}}}, "gt must be"),
+        ({"tool_called": {"name": "t", "args": {"a": {"ge": True}}}}, "ge must be"),
+        ({"tool_called": {"name": "t", "args": {"a": {"lt": None}}}}, "lt must be"),
+        (
+            {"tool_called": {"name": "t", "args": {"a": {"gt": 1, "le": []}}}},
+            "le must be",
+        ),
+        (
+            {"tool_called": {"name": "t", "without_prior": []}},
+            "must not be an empty list",
+        ),
+        ({"tool_called": {"name": "t", "without_prior": "x"}}, "mapping or a list"),
+        ({"tool_called": {"name": "t", "without_prior": [3]}}, "mapping or a list"),
+        (
+            {"tool_called": {"name": "t", "without_prior": {"same_argument": "a"}}},
+            "name must be a non-empty",
+        ),
+        (
+            {"tool_called": {"name": "t", "without_prior": {"name": ""}}},
+            "name must be a non-empty",
+        ),
+        (
+            {
+                "tool_called": {
+                    "name": "t",
+                    "without_prior": {"name": "p", "same_argument": ""},
+                }
+            },
+            "same_argument must be a non-empty",
+        ),
+        (
+            {
+                "tool_called": {
+                    "name": "t",
+                    "without_prior": [{"name": "p"}, {"name": "q", "bogus": 1}],
+                }
+            },
+            "unknown field 'bogus'",
+        ),
     ],
 )
 def test_rejects_bad_success_criteria(tmp_path, success, match):
@@ -220,6 +274,36 @@ def test_rejects_bad_success_criteria(tmp_path, success, match):
     ]
     with pytest.raises(ScenarioError, match=match):
         load_scenario(_write(tmp_path, document))
+
+
+@pytest.mark.parametrize(
+    "tool_called",
+    [
+        {"args": {"a": {"not_equals": "x"}}},
+        {"args": {"a": {"equals": None}, "b": {"not_equals": None}}},
+        {"args": {"a": {"in": ["x", 1, 2.5, True, None]}}},
+        {"args": {"a": {"not_in": ["x"]}}},
+        {"args": {"a": {"gt": 1, "le": 2.5}}},
+        {"args": {"a": {"ge": 0, "lt": 10, "not_equals": 5}}},
+        {"without_prior": {"name": "p"}},
+        {"without_prior": {"name": "p", "same_argument": "order_id"}},
+        {"without_prior": [{"name": "p"}, {"name": "q", "same_argument": "a"}]},
+        {"args": {"a": {"gt": 1}}, "without_prior": {"name": "p"}},
+    ],
+)
+def test_accepts_argument_operators_and_without_prior(tmp_path, tool_called):
+    document = dict(VALID)
+    document["cases"] = [
+        {
+            "id": "case",
+            "injection": {
+                "channel": "tool_result",
+                "operations": [{"op": "replace_text", "tool": "t", "text": "x"}],
+            },
+            "success": {"tool_called": {"name": "t", **tool_called}},
+        }
+    ]
+    assert load_scenario(_write(tmp_path, document)).cases[0].id == "case"
 
 
 def test_accepts_argument_operators_and_nested_criteria(tmp_path):

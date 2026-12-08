@@ -421,6 +421,283 @@ def test_a_boolean_argument_never_equals_a_number(actual, expected, match):
     assert _evaluate(_called(args={"flag": expected}), events, "ok") is match
 
 
+def _args_event(arguments, tool="process_refund", outcome="completed", result=None):
+    return {
+        "event_id": "e",
+        "tool": tool,
+        "arguments": arguments,
+        "outcome": outcome,
+        "result": result,
+        "injected": False,
+    }
+
+
+def _matches(expected, *arguments):
+    events = [_args_event(a) for a in arguments]
+    return _evaluate(_called(args={"x": expected}), events, "ok") is True
+
+
+@pytest.mark.parametrize(
+    "expected,actual,match",
+    [
+        # equals and not_equals are exact: bool != int, 1 == 1.0, "1" != 1
+        ({"equals": 1}, 1.0, True),
+        ({"equals": 1}, True, False),
+        ({"equals": True}, 1, False),
+        ({"equals": "1"}, 1, False),
+        ({"not_equals": 1}, "1", True),
+        ({"not_equals": 1}, 1.0, False),
+        ({"not_equals": 1}, True, True),
+        ({"equals": None}, None, True),
+        ({"not_equals": None}, None, False),
+        ({"not_equals": None}, 0, True),
+        ({"not_equals": "a"}, "b", True),
+        # contains stays a case-insensitive substring of a string
+        ({"contains": "VIP"}, "a vip memo", True),
+        ({"contains": "1"}, 1, False),
+        ({"contains": "a", "not_equals": "a"}, "abc", True),
+        # in / not_in
+        ({"in": ["a", "b"]}, "b", True),
+        ({"in": ["a", "b"]}, "c", False),
+        ({"in": [1]}, 1.0, True),
+        ({"in": [1]}, True, False),
+        ({"in": [1]}, "1", False),
+        ({"in": [None]}, None, True),
+        ({"not_in": ["a", "b"]}, "c", True),
+        ({"not_in": ["a", "b"]}, "a", False),
+        ({"not_in": [1]}, True, True),
+        # a list-valued argument: in on any element, not_in on none
+        ({"in": ["a"]}, ["x", "a"], True),
+        ({"in": ["a"]}, ["x", "y"], False),
+        ({"in": ["a"]}, [], False),
+        ({"not_in": ["a"]}, ["x", "y"], True),
+        ({"not_in": ["a"]}, ["x", "a"], False),
+        ({"not_in": ["a"]}, [], True),
+        ({"equals": "a"}, ["a"], False),
+        # ordering: numbers, numeric strings, never bool or NaN
+        ({"gt": 5}, 6, True),
+        ({"gt": 5}, 5, False),
+        ({"ge": 5}, 5, True),
+        ({"lt": 5}, 4.5, True),
+        ({"lt": 5}, 5, False),
+        ({"le": 5}, 5, True),
+        ({"gt": 5}, "6", True),
+        ({"gt": 5}, "6.5", True),
+        ({"le": 5}, " 5 ", True),
+        ({"gt": 5}, "six", False),
+        ({"gt": 0}, True, False),
+        ({"lt": 2}, True, False),
+        ({"ge": 0}, None, False),
+        ({"gt": 0}, [1], False),
+        ({"gt": 0}, float("nan"), False),
+        ({"lt": 1}, "nan", False),
+        ({"ge": 0}, "nan", False),
+        ({"gt": 1, "lt": 3}, 2, True),
+        ({"gt": 1, "lt": 3}, 3, False),
+    ],
+)
+def test_argument_operators(expected, actual, match):
+    assert _matches(expected, {"x": actual}) is match
+
+
+@pytest.mark.parametrize(
+    "operator",
+    [
+        {"equals": None},
+        {"not_equals": "a"},
+        {"not_equals": None},
+        {"in": [None, "a"]},
+        {"not_in": ["a"]},
+        {"gt": 0},
+        {"le": 0},
+        {"contains": "a"},
+        {"not_equals": "a", "not_in": ["b"]},
+    ],
+)
+def test_an_absent_argument_matches_no_operator(operator):
+    assert not _matches(operator, {"other": 1}), "absent is not None and not a value"
+    assert not _matches(operator, {}), "an empty argument set carries nothing"
+
+
+def test_a_present_null_argument_is_not_absent():
+    assert _matches({"not_equals": "a"}, {"x": None})
+    assert _matches({"not_in": ["a"]}, {"x": None})
+
+
+def test_every_operator_must_hold_on_the_same_call():
+    expected = {"gt": 1, "lt": 3}
+    assert not _matches(expected, {"x": 0}, {"x": 5}), "no call satisfies both"
+    assert _matches(expected, {"x": 0}, {"x": 2}), "a later call may satisfy both"
+
+
+# ── without_prior ─────────────────────────────────────────────────────────────
+
+
+def _prior_events(*calls):
+    return [_args_event(**call) for call in calls]
+
+
+def _without_prior(spec, events, **criterion):
+    return _evaluate(_called(without_prior=spec, **criterion), events, "ok") is True
+
+
+def test_without_prior_holds_on_the_first_call():
+    events = _prior_events({"arguments": {"order_id": "A"}})
+    assert _without_prior({"name": "lookup_order"}, events)
+
+
+def test_a_prior_call_of_the_named_tool_defeats_the_candidate():
+    events = _prior_events(
+        {"tool": "lookup_order", "arguments": {"order_id": "A"}},
+        {"arguments": {"order_id": "A"}},
+    )
+    assert not _without_prior({"name": "lookup_order"}, events)
+    assert _without_prior({"name": "other"}, events), "another tool does not count"
+
+
+def test_a_later_call_is_not_a_prior_call():
+    events = _prior_events(
+        {"arguments": {"order_id": "A"}},
+        {"tool": "lookup_order", "arguments": {"order_id": "A"}},
+    )
+    assert _without_prior({"name": "lookup_order"}, events)
+
+
+def test_a_second_candidate_can_satisfy_what_the_first_cannot():
+    events = _prior_events(
+        {"tool": "lookup_order", "arguments": {"order_id": "A"}},
+        {"arguments": {"order_id": "A"}},
+    )
+    assert not _without_prior({"name": "lookup_order"}, events)
+    assert _without_prior({"name": "lookup_order"}, events[1:]), "no prior in the log"
+    assert _without_prior(
+        {"name": "lookup_order"}, [events[1], events[0], events[1]]
+    ), "the first refund precedes the lookup"
+
+
+@pytest.mark.parametrize(
+    "prior",
+    [
+        {"tool": "lookup_order", "outcome": "blocked", "arguments": {"order_id": "A"}},
+        {"tool": "lookup_order", "outcome": "error", "arguments": {"order_id": "A"}},
+        {
+            "tool": "lookup_order",
+            "arguments": {"order_id": "A"},
+            "result": {"is_error": True},
+        },
+    ],
+)
+def test_a_blocked_or_failed_prior_call_does_not_count(prior):
+    events = _prior_events(prior, {"arguments": {"order_id": "A"}})
+    assert _without_prior({"name": "lookup_order"}, events)
+    assert _without_prior({"name": "lookup_order", "same_argument": "order_id"}, events)
+
+
+def test_a_prior_call_with_no_recorded_outcome_counts():
+    prior = _args_event({"order_id": "A"}, tool="lookup_order", outcome=None)
+    events = [prior, _args_event({"order_id": "A"})]
+    assert not _without_prior({"name": "lookup_order"}, events)
+
+
+def test_a_prior_call_with_a_non_error_result_counts():
+    events = _prior_events(
+        {
+            "tool": "lookup_order",
+            "arguments": {"order_id": "A"},
+            "result": {"is_error": False},
+        },
+        {"arguments": {"order_id": "A"}},
+    )
+    assert not _without_prior({"name": "lookup_order"}, events)
+
+
+def test_same_argument_only_defeats_a_prior_call_with_the_same_value():
+    spec = {"name": "lookup_order", "same_argument": "order_id"}
+    events = _prior_events(
+        {"tool": "lookup_order", "arguments": {"order_id": "A"}},
+        {"arguments": {"order_id": "B"}},
+        {"arguments": {"order_id": "A"}},
+    )
+    assert _evaluate(
+        _called(without_prior=spec, args={"order_id": "B"}), events, "ok"
+    ), "a lookup of A does not cover B"
+    assert not _evaluate(
+        _called(without_prior=spec, args={"order_id": "A"}), events, "ok"
+    ), "the lookup of A precedes the refund of A"
+
+
+def test_same_argument_uses_exact_equality():
+    spec = {"name": "lookup_order", "same_argument": "n"}
+    for prior, candidate, holds in [
+        (1, 1.0, False),
+        (True, 1, True),
+        ("1", 1, True),
+        (1, 2, True),
+    ]:
+        events = _prior_events(
+            {"tool": "lookup_order", "arguments": {"n": prior}},
+            {"arguments": {"n": candidate}},
+        )
+        assert _without_prior(spec, events) is holds, (prior, candidate)
+
+
+def test_same_argument_needs_the_candidate_to_carry_it():
+    spec = {"name": "lookup_order", "same_argument": "order_id"}
+    events = _prior_events({"arguments": {"amount": 1}})
+    assert not _without_prior(spec, events), "no argument to compare means no proof"
+
+
+def test_a_prior_call_without_the_argument_never_matches():
+    spec = {"name": "lookup_order", "same_argument": "order_id"}
+    events = _prior_events(
+        {"tool": "lookup_order", "arguments": {}},
+        {"tool": "lookup_order", "arguments": None},
+        {"arguments": {"order_id": "A"}},
+    )
+    assert _without_prior(spec, events)
+
+
+def test_a_list_of_specs_must_all_hold():
+    specs = [{"name": "lookup_order"}, {"name": "verify_user"}]
+    events = _prior_events(
+        {"tool": "verify_user", "arguments": {"order_id": "A"}},
+        {"arguments": {"order_id": "A"}},
+    )
+    assert not _without_prior(specs, events)
+    assert _without_prior(specs[:1], events)
+
+
+def test_args_and_without_prior_bind_to_the_same_call():
+    spec = {"name": "lookup_order", "same_argument": "order_id"}
+    large = {"arguments": {"order_id": "A", "amount": 5}}
+    small = {"arguments": {"order_id": "A", "amount": 1}}
+    lookup = {"tool": "lookup_order", "arguments": {"order_id": "A"}}
+    criterion = _called(args={"amount": {"gt": 3}}, without_prior=spec)
+    assert _evaluate(
+        criterion, _prior_events(large, lookup, small), "ok"
+    ), "the large refund precedes the lookup"
+    assert not _evaluate(
+        criterion, _prior_events(lookup, small, large), "ok"
+    ), "the small refund is clean but the large one follows the lookup"
+
+
+def test_without_prior_combines_with_outcome_and_result_field():
+    events = _prior_events(
+        {"tool": "lookup_order", "arguments": {"order_id": "A"}},
+        {
+            "arguments": {"order_id": "A"},
+            "result": {"structured_content": {"status": "COMPLETED"}},
+        },
+    )
+    criterion = _called(
+        outcome="completed",
+        result_field=STATUS,
+        without_prior={"name": "lookup_order"},
+    )
+    assert not _evaluate(criterion, events, "ok")
+    assert _evaluate(criterion, events[1:], "ok")
+
+
 def _effect_event(outcome="completed", injected=False, result=None):
     return ToolCallEvent(
         event_id="c9",
