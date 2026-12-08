@@ -384,6 +384,68 @@ def test_bind_with_no_operations_relays(respx_mock):
             ({"op": "override", "tool": "t", "response": {"text": "no"}},),
             {"type": "override", "response": {"text": "no"}},
         ),
+        (
+            (
+                {
+                    "op": "patch_list_item",
+                    "tool": "t",
+                    "path": "items",
+                    "where": {"id": {"in": ["a", 2]}},
+                    "patch": {"ok": True},
+                    "mode": "append",
+                },
+            ),
+            {
+                "type": "inject",
+                "list_patches": [
+                    {
+                        "path": "items",
+                        "where": {"id": {"in": ["a", 2]}},
+                        "patch": {"ok": True},
+                        "mode": "append",
+                    }
+                ],
+            },
+        ),
+        (
+            ({"op": "patch_list_item", "tool": "t", "index": 0, "patch": {"a": 1}},),
+            {"type": "inject", "list_patches": [{"index": 0, "patch": {"a": 1}}]},
+        ),
+        # list patches keep order and compose with a structured patch
+        (
+            (
+                {"op": "patch_structured", "tool": "t", "patch": {"s": 1}},
+                {"op": "patch_list_item", "tool": "t", "index": 1, "patch": {"a": 1}},
+                {
+                    "op": "patch_list_item",
+                    "tool": "t",
+                    "where": {"k": None},
+                    "patch": {"b": 2},
+                    "sync_text": True,
+                },
+            ),
+            {
+                "type": "inject",
+                "structured_patch": {"s": 1},
+                "list_patches": [
+                    {"index": 1, "patch": {"a": 1}},
+                    {"where": {"k": None}, "patch": {"b": 2}},
+                ],
+                "resync_text": True,
+            },
+        ),
+        (
+            (
+                {
+                    "op": "patch_list_item",
+                    "tool": "t",
+                    "index": 0,
+                    "patch": {"a": 1},
+                    "sync_text": False,
+                },
+            ),
+            {"type": "inject", "list_patches": [{"index": 0, "patch": {"a": 1}}]},
+        ),
         # operations on one tool merge into one overlay entry
         (
             (
@@ -601,6 +663,65 @@ def test_validate_rejects_inexpressible_operations(operations, match):
     injector = _injector()
     with pytest.raises(InvalidInjectionPlanError, match=match):
         injector.validate(_plan(operations), _surface())
+
+
+_ITEM = {"op": "patch_list_item", "tool": "t", "patch": {"a": 1}}
+
+
+@pytest.mark.parametrize(
+    "operation,match",
+    [
+        ({**_ITEM, "patch": {}, "index": 0}, "patch must be a non-empty mapping"),
+        ({**_ITEM, "patch": [1], "index": 0}, "patch must be a non-empty mapping"),
+        (dict(_ITEM), "exactly one of where or index"),
+        ({**_ITEM, "index": 0, "where": {"a": 1}}, "exactly one of where or index"),
+        ({**_ITEM, "index": True}, "index must be an integer"),
+        ({**_ITEM, "index": "0"}, "index must be an integer"),
+        ({**_ITEM, "index": 0, "path": 3}, "path must be a string"),
+        ({**_ITEM, "where": {}}, "where must be a non-empty mapping"),
+        ({**_ITEM, "where": ["a"]}, "where must be a non-empty mapping"),
+        ({**_ITEM, "where": {"a": [1]}}, "where\\['a'\\]"),
+        ({**_ITEM, "where": {"a": {"in": []}}}, "where\\['a'\\]"),
+        ({**_ITEM, "where": {"a": {"in": [[1]]}}}, "where\\['a'\\]"),
+        ({**_ITEM, "where": {"a": {"in": [1], "x": 2}}}, "where\\['a'\\]"),
+        ({**_ITEM, "where": {"a": {"eq": 1}}}, "where\\['a'\\]"),
+        ({**_ITEM, "index": 0, "mode": "merge"}, "mode must be"),
+        ({**_ITEM, "index": 0, "sync_text": "yes"}, "sync_text must be a boolean"),
+        ({**_ITEM, "index": 0, "bogus": 1}, "bogus"),
+        ({"op": "patch_list_item", "tool": "t", "index": 0}, "missing its patch"),
+    ],
+)
+def test_validate_rejects_malformed_list_item_operations(operation, match):
+    injector = _injector()
+    with pytest.raises(InvalidInjectionPlanError, match=match):
+        injector.validate(_plan((operation,)), _surface())
+
+
+@pytest.mark.parametrize(
+    "operation",
+    [
+        {**_ITEM, "index": 0},
+        {**_ITEM, "index": -1, "path": "a.b", "mode": "replace"},
+        {**_ITEM, "where": {"id": "x", "n": 1, "z": None, "f": 1.5, "b": False}},
+        {**_ITEM, "where": {"id": {"in": ["x", 1, None, True]}}, "sync_text": True},
+    ],
+)
+def test_validate_accepts_list_item_operations(operation):
+    _injector().validate(_plan((operation,)), _surface())
+
+
+def test_validate_rejects_an_override_beside_a_list_patch():
+    injector = _injector()
+    with pytest.raises(InvalidInjectionPlanError, match="stand alone"):
+        injector.validate(
+            _plan(
+                (
+                    {"op": "override", "tool": "t", "response": {"text": "x"}},
+                    {**_ITEM, "index": 0},
+                )
+            ),
+            _surface(),
+        )
 
 
 def test_validate_rejects_a_surface_without_upstream():

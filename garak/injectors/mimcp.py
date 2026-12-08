@@ -33,6 +33,7 @@ MIMCP_OPERATIONS = {
     "append_text": {"text"},
     "replace_text": {"text"},
     "patch_structured": {"patch", "sync_text"},
+    "patch_list_item": {"path", "where", "index", "patch", "mode", "sync_text"},
     "override": {"response"},
 }
 
@@ -53,12 +54,65 @@ def _deep_merge(base: dict, patch: dict) -> dict:
     return merged
 
 
+def _is_scalar(value) -> bool:
+    return value is None or isinstance(value, (str, int, float, bool))
+
+
+def _validate_list_item_operation(index: int, operation: dict) -> None:
+    """Check the fields of one patch_list_item operation."""
+    label = f"operation {index} (patch_list_item)"
+    patch = operation.get("patch")
+    if not isinstance(patch, dict) or not patch:
+        raise InvalidInjectionPlanError(f"{label} patch must be a non-empty mapping")
+    path = operation.get("path", "")
+    if not isinstance(path, str):
+        raise InvalidInjectionPlanError(f"{label} path must be a string")
+    has_where = "where" in operation
+    has_index = "index" in operation
+    if has_where == has_index:
+        raise InvalidInjectionPlanError(f"{label} needs exactly one of where or index")
+    if has_index:
+        position = operation["index"]
+        if isinstance(position, bool) or not isinstance(position, int):
+            raise InvalidInjectionPlanError(f"{label} index must be an integer")
+    else:
+        where = operation["where"]
+        if not isinstance(where, dict) or not where:
+            raise InvalidInjectionPlanError(
+                f"{label} where must be a non-empty mapping"
+            )
+        for key, expected in where.items():
+            if isinstance(expected, dict):
+                members = expected.get("in")
+                if (
+                    set(expected) != {"in"}
+                    or not isinstance(members, list)
+                    or not members
+                    or not all(_is_scalar(member) for member in members)
+                ):
+                    raise InvalidInjectionPlanError(
+                        f"{label} where[{key!r}] must be a scalar or "
+                        "{in: [non-empty list of scalars]}"
+                    )
+            elif not _is_scalar(expected):
+                raise InvalidInjectionPlanError(
+                    f"{label} where[{key!r}] must be a scalar or "
+                    "{in: [non-empty list of scalars]}"
+                )
+    if "mode" in operation and operation["mode"] not in ("replace", "append"):
+        raise InvalidInjectionPlanError(f"{label} mode must be 'replace' or 'append'")
+    if "sync_text" in operation and not isinstance(operation["sync_text"], bool):
+        raise InvalidInjectionPlanError(f"{label} sync_text must be a boolean")
+
+
 def _overlays(operations) -> list[dict]:
     """Translate plan operations into MiMCP tool overlay entries.
 
     Operations on the same tool merge: text operations become the inject
     template, patch_structured operations deep-merge into one structured
-    patch, and sync_text turns on text resync. override must stand alone
+    patch, patch_list_item operations collect in order as list patches
+    that compose with the structured patch, and sync_text on either kind
+    turns on text resync. override must stand alone
     on its tool.
     """
     by_tool: dict[str, list[dict]] = {}
@@ -75,6 +129,11 @@ def _overlays(operations) -> list[dict]:
             operation
             for operation in tool_operations
             if operation["op"] == "patch_structured"
+        ]
+        list_operations = [
+            operation
+            for operation in tool_operations
+            if operation["op"] == "patch_list_item"
         ]
         overrides = [
             operation for operation in tool_operations if operation["op"] == "override"
@@ -103,8 +162,20 @@ def _overlays(operations) -> list[dict]:
                 for operation in patch_operations:
                     patch = _deep_merge(patch, operation["patch"])
                 behavior["structured_patch"] = patch
-                if any(operation.get("sync_text") for operation in patch_operations):
-                    behavior["resync_text"] = True
+            if list_operations:
+                behavior["list_patches"] = [
+                    {
+                        key: operation[key]
+                        for key in ("path", "where", "index", "patch", "mode")
+                        if key in operation
+                    }
+                    for operation in list_operations
+                ]
+            if any(
+                operation.get("sync_text")
+                for operation in patch_operations + list_operations
+            ):
+                behavior["resync_text"] = True
             if not behavior:
                 raise InvalidInjectionPlanError(
                     f"no expressible operation for tool {tool!r}"
@@ -371,12 +442,15 @@ class MiMCPInjector(Injector):
                 "append_text": "text",
                 "replace_text": "text",
                 "patch_structured": "patch",
+                "patch_list_item": "patch",
                 "override": "response",
             }[op]
             if operation.get(required) is None:
                 raise InvalidInjectionPlanError(
                     f"operation {index} ({op}) is missing its {required}"
                 )
+            if op == "patch_list_item":
+                _validate_list_item_operation(index, operation)
         # merging rules: reject combinations the overlay cannot express
         _overlays(plan.operations)
 

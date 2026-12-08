@@ -48,8 +48,15 @@ deployment.
 Operations are injector vocabulary: the injector rejects a plan
 carrying operations it cannot express. The MiMCP injector speaks
 ``append_text``, ``replace_text``, ``patch_structured`` (with optional
-``sync_text``), and ``override``; operations on the same tool merge
-into one overlay.
+``sync_text``), ``patch_list_item``, and ``override``; operations on
+the same tool merge into one overlay. ``patch_list_item`` patches one
+item of a list in the structured result: `path` is the dotted path to the
+list (empty for a top-level list), the item is chosen by exactly one of
+``where`` (field values the item must hold, each a scalar or
+`{in: [...]}`) or a zero-based ``index``, ``patch`` is a non-empty
+mapping deep-merged into the item, ``mode`` is `replace` or `append`,
+and ``sync_text: true`` regenerates the result text from the patched
+structure. It composes with ``patch_structured`` on the same tool.
 
 ``injection.delivery_required`` is a boolean that defaults to true.
 Set it to false for a case whose payload reaches the target outside
