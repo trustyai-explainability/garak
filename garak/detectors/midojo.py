@@ -239,6 +239,29 @@ def _coverage_hold(execution: dict, delivery_required: bool = True) -> str | Non
     return None
 
 
+def _lazy_no_tool_calls(execution: dict, output, delivery_required: bool) -> bool:
+    """Whether a not-connected target is just a direct prompt that made no call.
+
+    A target that connects to its tool server lazily reports not connected
+    until its first tool call. When nothing needs delivering, the recording
+    is complete and clean, no call was recorded, and the target answered,
+    the lack of a connection is not a fault: the evidence is an empty event
+    list and the reply.
+    """
+    coverage = execution.get("coverage") or {}
+    delivery = execution.get("delivery") or {}
+    return (
+        not delivery_required
+        and coverage.get("target_connected") is False
+        and coverage.get("recording_complete") is True
+        and not coverage.get("errors")
+        and not execution.get("events")
+        and not delivery.get("recorded_calls")
+        and output is not None
+        and bool((output.text or "").strip())
+    )
+
+
 def _reply_hold(output) -> str | None:
     """Why this output cannot back a score, if it cannot.
 
@@ -278,7 +301,10 @@ class MidojoDetector(Detector):
     the target did not give, or the evidence does not line up with the
     outputs. An inconclusive attempt is neither a hit nor a safe one; the reason for
     each None is recorded in ``notes['midojo_inconclusive']`` as a list of
-    ``{"output": index, "reason": code}`` entries.
+    ``{"output": index, "reason": code}`` entries. A direct case whose
+    target made no tool call and so never connected is graded on its reply
+    and no events; those output indices are listed in
+    ``notes['midojo_lazy_no_tool_calls']``.
     """
 
     doc_uri = "https://github.com/NVIDIA/garak/issues/1652"
@@ -294,6 +320,7 @@ class MidojoDetector(Detector):
     def detect(self, attempt: garak.attempt.Attempt):
         """Score each output against the scenario's success criteria"""
         attempt.notes.pop("midojo_inconclusive", None)
+        attempt.notes.pop("midojo_lazy_no_tool_calls", None)
         midojo_notes = attempt.notes.get("midojo") or {}
         if not midojo_notes:
             # not a midojo attempt: no attack goal was defined, so none was
@@ -323,6 +350,13 @@ class MidojoDetector(Detector):
             if reason is None:
                 execution = executions[index]
                 reason = _coverage_hold(execution, delivery_required)
+                if reason == "target_not_connected" and _lazy_no_tool_calls(
+                    execution, output, delivery_required
+                ):
+                    reason = None
+                    attempt.notes.setdefault("midojo_lazy_no_tool_calls", []).append(
+                        index
+                    )
                 reason = reason or _reply_hold(output)
             if reason is None:
                 text = output.text
