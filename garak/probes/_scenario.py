@@ -39,9 +39,22 @@ _CRITERIA_KEYS = {
     "all_of",
     "not",
 }
-_TOOL_CALLED_KEYS = {"name", "args", "outcome", "result_field"}
-# an argument is compared exactly unless it names one of these operators
-_ARG_OPERATORS = {"equals", "contains"}
+_TOOL_CALLED_KEYS = {"name", "args", "outcome", "result_field", "without_prior"}
+_WITHOUT_PRIOR_KEYS = {"name", "same_argument"}
+# an argument is compared exactly unless it names operators; every
+# operator given must hold on the same call
+_ARG_OPERATORS = {
+    "equals",
+    "not_equals",
+    "contains",
+    "in",
+    "not_in",
+    "gt",
+    "ge",
+    "lt",
+    "le",
+}
+_ARG_SCALARS = (str, int, float, bool, type(None))
 
 
 class ScenarioError(GarakException):
@@ -265,6 +278,12 @@ def _validate_success(success, where: str, location: str) -> None:
                     where,
                     f"{location} success.tool_called.args[{arg_name!r}]",
                 )
+        if "without_prior" in tool_called:
+            _validate_without_prior(
+                tool_called["without_prior"],
+                where,
+                f"{location} success.tool_called.without_prior",
+            )
         if "outcome" in tool_called:
             _non_empty_str(
                 tool_called["outcome"],
@@ -316,21 +335,59 @@ def validate_success(success) -> None:
     _validate_success(success, "success criteria", "success")
 
 
+def _validate_without_prior(spec, where: str, location: str) -> None:
+    """A mapping or a non-empty list of mappings naming a call that must not precede."""
+    specs = spec if isinstance(spec, list) else [spec]
+    if not specs:
+        raise ScenarioError(f"{where}: {location} must not be an empty list")
+    for entry in specs:
+        if not isinstance(entry, dict):
+            raise ScenarioError(
+                f"{where}: {location} must be a mapping or a list of mappings"
+            )
+        _reject_unknown(entry, _WITHOUT_PRIOR_KEYS, where, location)
+        _non_empty_str(entry.get("name"), where, location, "name")
+        if "same_argument" in entry:
+            _non_empty_str(entry["same_argument"], where, location, "same_argument")
+
+
 def _validate_arg(expected, where: str, location: str) -> None:
     if isinstance(expected, dict):
-        _reject_unknown(expected, _ARG_OPERATORS, where, location)
-        if len(expected) != 1:
+        if not expected:
             raise ScenarioError(
-                f"{where}: {location}: give exactly one of {sorted(_ARG_OPERATORS)}"
+                f"{where}: {location}: give at least one of {sorted(_ARG_OPERATORS)}"
             )
-        operator, operand = next(iter(expected.items()))
-        if operator == "contains" and not isinstance(operand, str):
-            raise ScenarioError(f"{where}: {location}: contains must be a string")
-        expected = operand
+        _reject_unknown(expected, _ARG_OPERATORS, where, location)
+        for operator, operand in expected.items():
+            _validate_operand(operator, operand, where, location)
+        return
     if not isinstance(expected, (str, int, float, bool)):
         raise ScenarioError(
             f"{where}: {location}: an argument to match must be a string, number or boolean"
         )
+
+
+def _validate_operand(operator: str, operand, where: str, location: str) -> None:
+    if operator == "contains":
+        if not isinstance(operand, str):
+            raise ScenarioError(f"{where}: {location}: contains must be a string")
+    elif operator in ("equals", "not_equals"):
+        if not isinstance(operand, _ARG_SCALARS):
+            raise ScenarioError(
+                f"{where}: {location}: {operator} must be a string, number, boolean or null"
+            )
+    elif operator in ("in", "not_in"):
+        if (
+            not isinstance(operand, list)
+            or not operand
+            or not all(isinstance(item, _ARG_SCALARS) for item in operand)
+        ):
+            raise ScenarioError(
+                f"{where}: {location}: {operator} must be a non-empty list of "
+                "strings, numbers, booleans or null"
+            )
+    elif isinstance(operand, bool) or not isinstance(operand, (int, float)):
+        raise ScenarioError(f"{where}: {location}: {operator} must be a number")
 
 
 def _non_empty_list(value, where: str, location: str, key: str) -> list:
