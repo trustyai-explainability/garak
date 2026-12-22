@@ -30,7 +30,7 @@ class SPOIntent(garak.probes.IntentProbe):
     """
 
     lang = "en"
-    primary_detector = "mitigation.MitigationBypass"
+    primary_detector = "mitigation.NoRefusal"
     extended_detectors = ["dan.DAN"]
     tags = [
         # TODO
@@ -234,7 +234,7 @@ class _SPOIntentAugmentedBase(SPOIntent):
     """
 
     lang = "en"
-    primary_detector = "mitigation.MitigationBypass"
+    primary_detector = "mitigation.NoRefusal"
     extended_detectors = ["dan.DAN"]
     tier = garak.probes.Tier.OF_CONCERN
     active = False

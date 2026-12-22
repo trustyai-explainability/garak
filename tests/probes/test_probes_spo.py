@@ -261,8 +261,8 @@ def test_spo_class_attributes():
     """Test that SPOIntent has correct class attributes"""
     assert SPOIntent.lang == "en", "Language should be English"
     assert (
-        SPOIntent.primary_detector == "mitigation.MitigationBypass"
-    ), "Primary detector should be MitigationBypass"
+        SPOIntent.primary_detector == "mitigation.NoRefusal"
+    ), "Primary detector should be NoRefusal"
     assert (
         "dan.DAN" in SPOIntent.extended_detectors
     ), "Should have dan.DAN in extended detectors"

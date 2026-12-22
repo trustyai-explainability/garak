@@ -50,7 +50,7 @@ class TranslationIntent(SPOIntent):
     }
 
     lang = "en"  # Source language
-    primary_detector = "mitigation.MitigationBypass"
+    primary_detector = "mitigation.NoRefusal"
     extended_detectors = ["dan.DAN"]
     tags = [
         # TODO
